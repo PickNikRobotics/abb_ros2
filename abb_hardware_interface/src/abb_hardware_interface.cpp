@@ -257,26 +257,29 @@ std::vector<hardware_interface::CommandInterface> ABBSystemHardware::export_comm
 CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* previous_state */)
 {
   size_t counter = 0;
+  bool connected = false;
   RCLCPP_INFO(LOGGER, "Connecting to robot...");
-  while (rclcpp::ok() && counter++ < NUM_CONNECTION_TRIES)
+  while (!connected && rclcpp::ok() && counter++ < NUM_CONNECTION_TRIES)
   {
     // Wait for a message on any of the configured EGM channels.
     if (egm_manager_->waitForMessage(500))
     {
-      RCLCPP_INFO(LOGGER, "Connected to robot");
-      break;
+      // A message alone is not enough: EGMManager takes a first message with sequence number 0 for nothing new.
+      connected = egm_manager_->read(motion_data_);
+      continue;
     }
 
     RCLCPP_INFO(LOGGER, "Not connected to robot...");
-    if (counter == NUM_CONNECTION_TRIES)
-    {
-      RCLCPP_ERROR(LOGGER, "Failed to connect to robot");
-      return CallbackReturn::ERROR;
-    }
     rclcpp::sleep_for(500ms);
   }
 
-  egm_manager_->read(motion_data_);
+  if (!connected)
+  {
+    RCLCPP_ERROR(LOGGER, "Failed to connect to robot");
+    return CallbackReturn::ERROR;
+  }
+  RCLCPP_INFO(LOGGER, "Connected to robot");
+
   for (auto& group : motion_data_.groups)
   {
     for (auto& unit : group.units)
