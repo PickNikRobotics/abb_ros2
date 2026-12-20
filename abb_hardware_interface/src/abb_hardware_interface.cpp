@@ -294,6 +294,44 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
   return CallbackReturn::SUCCESS;
 }
 
+CallbackReturn ABBSystemHardware::on_deactivate(const rclcpp_lifecycle::State& /* previous_state */)
+{
+  stop_motion();
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn ABBSystemHardware::on_error(const rclcpp_lifecycle::State& /* previous_state */)
+{
+  stop_motion();
+  return CallbackReturn::SUCCESS;
+}
+
+void ABBSystemHardware::stop_motion()
+{
+  // Without new commands, abb_libegm keeps answering the robot with the last ones, speed included.
+  for (auto& group : sent_motion_data_.groups)
+  {
+    for (auto& unit : group.units)
+    {
+      for (auto& joint : unit.joints)
+      {
+        joint.command.velocity = 0.0;
+      }
+    }
+  }
+  egm_manager_->write(sent_motion_data_);
+  // A later start must not send these positions again.
+  sent_motion_data_.groups.clear();
+
+  for (const auto& group : motion_data_.groups)
+  {
+    if (!group.egm_channel_data.is_active)
+    {
+      RCLCPP_WARN(LOGGER, "No EGM messages from the robot: speed zero was not sent");
+    }
+  }
+}
+
 return_type ABBSystemHardware::read(const rclcpp::Time& time, const rclcpp::Duration& period)
 {
   egm_manager_->read(motion_data_);
@@ -303,6 +341,8 @@ return_type ABBSystemHardware::read(const rclcpp::Time& time, const rclcpp::Dura
 return_type ABBSystemHardware::write(const rclcpp::Time& time, const rclcpp::Duration& period)
 {
   egm_manager_->write(motion_data_);
+  // Only commands that got through: write() throws on a command it refuses.
+  sent_motion_data_ = motion_data_;
   return return_type::OK;
 }
 
