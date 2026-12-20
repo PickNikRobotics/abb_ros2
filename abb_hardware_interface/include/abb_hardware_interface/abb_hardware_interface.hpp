@@ -59,6 +59,12 @@ public:
   CallbackReturn on_activate(const rclcpp_lifecycle::State& previous_state) override;
 
   ROS2_CONTROL_DRIVER_PUBLIC
+  CallbackReturn on_deactivate(const rclcpp_lifecycle::State& previous_state) override;
+
+  ROS2_CONTROL_DRIVER_PUBLIC
+  CallbackReturn on_error(const rclcpp_lifecycle::State& previous_state) override;
+
+  ROS2_CONTROL_DRIVER_PUBLIC
   return_type read(const rclcpp::Time& time, const rclcpp::Duration& period) override;
 
   ROS2_CONTROL_DRIVER_PUBLIC
@@ -71,6 +77,12 @@ private:
 
   // Store the state and commands for the robot(s)
   abb::robot::MotionData motion_data_;
+
+  // The last commands the robot was sent.
+  abb::robot::MotionData sent_motion_data_;
+
+  // Sends speed zero, with the positions last sent.
+  void stop_motion();
 };
 
 }  // namespace abb_hardware_interface
