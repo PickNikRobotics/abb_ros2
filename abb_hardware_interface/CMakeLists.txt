@@ -76,6 +76,11 @@ if(BUILD_TESTING)
   set(ament_cmake_cpplint_FOUND TRUE)
   set(ament_cmake_uncrustify_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
+
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_start_and_stop test/test_start_and_stop.cpp)
+  target_include_directories(test_start_and_stop PRIVATE include)
+  target_link_libraries(test_start_and_stop ${PROJECT_NAME})
 endif()
 
 ament_export_include_directories(include)

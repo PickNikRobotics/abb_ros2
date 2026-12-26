@@ -16,12 +16,33 @@
 #include <abb_hardware_interface/abb_hardware_interface.hpp>
 #include <abb_hardware_interface/utilities.hpp>
 
+#include <algorithm>
+#include <stdexcept>
+#include <thread>
+
 using namespace std::chrono_literals;
 
 namespace abb_hardware_interface
 {
-static constexpr size_t NUM_CONNECTION_TRIES = 100;
+// A robot that is silent for this long may have been moved meanwhile, so the driver has to be started again. Shorter,
+// and the pause between two EGMRunJoint instructions could count as a lost link.
+static constexpr auto MAX_SILENCE = 500ms;
+// About twelve messages of the robot. Each gets speed zero as the answer, in case one gets lost.
+static constexpr auto TIME_TO_SEND_STOP = 50ms;
 static const rclcpp::Logger LOGGER = rclcpp::get_logger("ABBSystemHardware");
+
+// Commands the robot to stay where it says it is.
+static void command_standstill(abb::robot::MotionData::MechanicalUnitGroup& group)
+{
+  for (auto& unit : group.units)
+  {
+    for (auto& joint : unit.joints)
+    {
+      joint.command.position = joint.state.position;
+      joint.command.velocity = 0.0;
+    }
+  }
+}
 
 CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo& info)
 {
@@ -175,7 +196,6 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
   }
 
   // Create channel configuration for each mechanical unit group
-  std::vector<abb::robot::EGMManager::ChannelConfiguration> channel_configurations;
   for (const auto& group : robot_controller_description_.mechanical_units_groups())
   {
     try
@@ -183,7 +203,7 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
       const auto egm_port = stoi(info_.hardware_parameters[group.name() + "egm_port"]);
       const auto channel_configuration =
           abb::robot::EGMManager::ChannelConfiguration{ static_cast<uint16_t>(egm_port), group };
-      channel_configurations.emplace_back(channel_configuration);
+      channel_configurations_.emplace_back(channel_configuration);
       RCLCPP_INFO_STREAM(LOGGER,
                          "Configuring EGM for mechanical unit group " << group.name() << " on port " << egm_port);
     }
@@ -194,16 +214,6 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
       return CallbackReturn::ERROR;
     }
   }
-  try
-  {
-    egm_manager_ = std::make_unique<abb::robot::EGMManager>(channel_configurations);
-  }
-  catch (std::runtime_error& e)
-  {
-    RCLCPP_ERROR_STREAM(LOGGER, "Failed to initialize EGM connection");
-    return CallbackReturn::ERROR;
-  }
-
   return CallbackReturn::SUCCESS;
 }
 
@@ -256,53 +266,187 @@ std::vector<hardware_interface::CommandInterface> ABBSystemHardware::export_comm
 
 CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* previous_state */)
 {
-  size_t counter = 0;
+  // A new link has no messages waiting from before, and no old command to answer with.
+  egm_manager_.reset();
+  last_heard_.assign(motion_data_.groups.size(), std::chrono::steady_clock::time_point());
+  bool connected = false;
   RCLCPP_INFO(LOGGER, "Connecting to robot...");
-  while (rclcpp::ok() && counter++ < NUM_CONNECTION_TRIES)
+  try
   {
-    // Wait for a message on any of the configured EGM channels.
-    if (egm_manager_->waitForMessage(500))
-    {
-      RCLCPP_INFO(LOGGER, "Connected to robot");
-      break;
-    }
+    egm_manager_ = std::make_unique<abb::robot::EGMManager>(channel_configurations_);
 
-    RCLCPP_INFO(LOGGER, "Not connected to robot...");
-    if (counter == NUM_CONNECTION_TRIES)
+    // While the driver waits for the others, each robot that sends is told to stay where it was first heard. Without an
+    // answer, its messages would pile up. A copy, since a controller that was left on goes on writing its commands.
+    auto stay = motion_data_;
+    rclcpp::Clock clock(RCL_STEADY_TIME);
+    const auto end = std::chrono::steady_clock::now() + connection_timeout_;
+    while (!connected && rclcpp::ok() && std::chrono::steady_clock::now() < end)
     {
-      RCLCPP_ERROR(LOGGER, "Failed to connect to robot");
-      return CallbackReturn::ERROR;
-    }
-    rclcpp::sleep_for(500ms);
-  }
-
-  egm_manager_->read(motion_data_);
-  for (auto& group : motion_data_.groups)
-  {
-    for (auto& unit : group.units)
-    {
-      for (auto& joint : unit.joints)
+      RCLCPP_INFO_THROTTLE(LOGGER, clock, 1000, "Not connected to robot...");
+      egm_manager_->waitForMessage(2);  // not a fixed pause, or a busy computer falls behind the robot
+      egm_manager_->read(motion_data_);
+      connected = true;
+      bool any_new_message = false;
+      for (std::size_t i = 0; i < motion_data_.groups.size(); ++i)
       {
-        joint.command.position = joint.state.position;
-        joint.command.velocity = 0.0;
+        const auto& channel = motion_data_.groups[i].egm_channel_data;
+        auto& last_channel = stay.groups[i].egm_channel_data;
+        connected = connected && channel.is_active;
+        if (channel.is_active &&
+            channel.input.header().sequence_number() != last_channel.input.header().sequence_number())
+        {
+          const auto now = std::chrono::steady_clock::now();
+          if (now - last_heard_[i] > MAX_SILENCE)
+          {
+            stay.groups[i] = motion_data_.groups[i];
+            command_standstill(stay.groups[i]);
+          }
+          last_channel = channel;
+          last_heard_[i] = now;
+          any_new_message = true;
+        }
+      }
+      // One answer per message: abb_libegm keeps a spare one, and a robot that comes back would get it.
+      if (any_new_message && !connected)
+      {
+        egm_manager_->write(stay);
       }
     }
   }
+  catch (const std::exception& e)  // for example, the port is taken, or an arm stands outside its joint limits
+  {
+    RCLCPP_ERROR(LOGGER, "EGM connection failed: %s", e.what());
+  }
+
+  if (!connected)
+  {
+    RCLCPP_ERROR(LOGGER, "Failed to connect to robot");
+    egm_manager_.reset();
+    return CallbackReturn::ERROR;
+  }
+  RCLCPP_INFO(LOGGER, "Connected to robot");
+
+  std::for_each(motion_data_.groups.begin(), motion_data_.groups.end(), command_standstill);
+  last_heard_.assign(motion_data_.groups.size(), std::chrono::steady_clock::now());
 
   RCLCPP_INFO(LOGGER, "ros2_control hardware interface was successfully started!");
 
   return CallbackReturn::SUCCESS;
 }
 
+CallbackReturn ABBSystemHardware::on_deactivate(const rclcpp_lifecycle::State& /* previous_state */)
+{
+  stop_and_close_link();
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn ABBSystemHardware::on_error(const rclcpp_lifecycle::State& /* previous_state */)
+{
+  stop_and_close_link();
+  return CallbackReturn::SUCCESS;
+}
+
+void ABBSystemHardware::stop_and_close_link()
+{
+  if (!egm_manager_)
+  {
+    return;
+  }
+
+  // A copy, since a controller that was left on goes on writing its commands to motion_data_ meanwhile.
+  auto stop = motion_data_;
+  for (auto& group : stop.groups)
+  {
+    for (auto& unit : group.units)
+    {
+      for (auto& joint : unit.joints)
+      {
+        joint.command.velocity = 0.0;
+        // After an error this can be the command that was refused. Written this way round, NaN counts as refused too.
+        if (!(joint.command.position >= joint.lower_limit && joint.command.position <= joint.upper_limit))
+        {
+          joint.command.position = joint.state.position;
+        }
+      }
+    }
+  }
+
+  // Once is not enough: EGMManager sends nothing if it got no new message in its last few reads.
+  std::vector<bool> stop_sent(stop.groups.size(), false);
+  try
+  {
+    const auto start = std::chrono::steady_clock::now();
+    egm_manager_->read(stop);
+    bool all_silent = true;
+    for (std::size_t i = 0; i < stop.groups.size(); ++i)
+    {
+      all_silent = all_silent && !stop.groups[i].egm_channel_data.is_active && start - last_heard_[i] > MAX_SILENCE;
+    }
+    // If nobody is there to stop, the link closes at once: a robot that came back now would get the old command first.
+    const auto end = all_silent ? start : start + TIME_TO_SEND_STOP;
+    while (std::chrono::steady_clock::now() < end)
+    {
+      egm_manager_->read(stop);
+      for (std::size_t i = 0; i < stop.groups.size(); ++i)
+      {
+        if (stop.groups[i].egm_channel_data.is_active && !stop_sent[i])
+        {
+          stop_sent[i] = true;
+          if (start - last_heard_[i] > MAX_SILENCE)
+          {
+            command_standstill(stop.groups[i]);  // The robot is back, and may have been moved meanwhile.
+          }
+        }
+      }
+      egm_manager_->write(stop);
+      std::this_thread::sleep_for(2ms);
+    }
+  }
+  catch (const std::exception& e)  // for example, the arm stands outside its joint limits
+  {
+    RCLCPP_ERROR(LOGGER, "Cannot send speed zero: %s", e.what());
+  }
+  for (std::size_t i = 0; i < stop_sent.size(); ++i)
+  {
+    if (!stop_sent[i])
+    {
+      RCLCPP_WARN(LOGGER, "Speed zero was not sent to group '%s'", stop.groups[i].name.c_str());
+    }
+  }
+  egm_manager_.reset();
+}
+
 return_type ABBSystemHardware::read(const rclcpp::Time& time, const rclcpp::Duration& period)
 {
+  if (!egm_manager_)
+  {
+    return return_type::OK;  // The driver is off. The joint states stay as last read.
+  }
   egm_manager_->read(motion_data_);
+
+  const auto now = std::chrono::steady_clock::now();
+  for (std::size_t i = 0; i < motion_data_.groups.size(); ++i)
+  {
+    const auto& group = motion_data_.groups[i];
+    if (group.egm_channel_data.is_active)
+    {
+      last_heard_[i] = now;
+    }
+    else if (now - last_heard_[i] > MAX_SILENCE)
+    {
+      RCLCPP_ERROR(LOGGER, "The robot stopped sending EGM messages (group '%s')", group.name.c_str());
+      return return_type::ERROR;  // ros2_control then stops the controllers and calls on_error()
+    }
+  }
   return return_type::OK;
 }
 
 return_type ABBSystemHardware::write(const rclcpp::Time& time, const rclcpp::Duration& period)
 {
-  egm_manager_->write(motion_data_);
+  if (egm_manager_)
+  {
+    egm_manager_->write(motion_data_);
+  }
   return return_type::OK;
 }
 
